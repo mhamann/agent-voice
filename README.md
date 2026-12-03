@@ -2,7 +2,7 @@
 
 Spoken alerts on your Mac when a coding agent on any of your machines needs you.
 
-> **pasture1, api-server. Claude has a question. Which database should the migration target?**
+> **build-box, api-server. Claude has a question. Which database should the migration target?**
 
 When Claude Code finishes, asks a question, wants permission or has a plan ready, or Codex
 finishes a turn, a short alert is spoken on your Mac with
