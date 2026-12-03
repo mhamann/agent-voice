@@ -1,0 +1,17 @@
+{
+  "voice": "Freya",
+  "speed": 0.0,
+  "chime": "/System/Library/Sounds/Glass.aiff",
+  "volume": 1.0,
+  "loudness_dbfs": -14.0,
+  "duck_level": 0.15,
+  "summarize": true,
+  "summary_model": "claude-haiku-5-5",
+  "host_names": {},
+  "host_voices": {
+    "Mac": "Freya",
+    "server": "Miles"
+  },
+  "meeting_mode": "hold",
+  "meeting_clear_seconds": 15
+}

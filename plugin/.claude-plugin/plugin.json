@@ -1,0 +1,9 @@
+{
+  "name": "agent-voice",
+  "displayName": "Agent Voice",
+  "description": "Speaks a short alert on your Mac when Claude finishes, asks a question, or needs permission, from any machine. Includes the hooks and a skill for operating the voice daemon.",
+  "author": { "name": "Matt Hamann" },
+  "homepage": "https://github.com/mhamann/agent-voice",
+  "repository": "https://github.com/mhamann/agent-voice",
+  "keywords": ["notifications", "tts", "voice", "hooks"]
+}

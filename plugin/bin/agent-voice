@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""agent-voice: tell the voice daemon on the Mac that an agent needs attention.
+
+Stdlib only (Python 3.8+), so the same file runs on every machine. It posts to
+http://127.0.0.1:47123, which is either the daemon itself (on the Mac) or a reverse
+SSH tunnel back to it (on remote machines). It never blocks or fails the agent: hook
+modes fork, send in the background and always exit 0.
+
+  agent-voice hook                    Claude Code hook (JSON on stdin)
+  agent-voice codex [--then CMD...] JSON   Codex `notify` program (JSON as last arg)
+  agent-voice say TEXT...             speak arbitrary text
+  agent-voice mute [MINUTES]          mute (no arg = until unmuted)
+  agent-voice unmute | status | test
+
+Env: AGENT_VOICE=0 disables; AGENT_VOICE_HOST overrides the spoken machine name;
+AGENT_VOICE_URL overrides the endpoint.
+"""
+import hashlib
+import json
+import os
+import socket
+import tempfile
+import time
+import sys
+import urllib.request
+
+URL = os.environ.get("AGENT_VOICE_URL", "http://127.0.0.1:47123")
+NAME_FILE = os.path.expanduser("~/.config/agent-voice/host-name")
+
+
+def host_name():
+    if os.environ.get("AGENT_VOICE_HOST"):
+        return os.environ["AGENT_VOICE_HOST"]
+    try:
+        with open(NAME_FILE) as f:
+            n = f.read().strip()
+            if n:
+                return n
+    except OSError:
+        pass
+    return socket.gethostname().split(".")[0]
+
+
+def post(path, body, timeout=4.0):
+    req = urllib.request.Request(
+        URL + path, data=json.dumps(body).encode(), headers={"content-type": "application/json"}
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read() or b"{}")
+
+
+def get(path, timeout=4.0):
+    with urllib.request.urlopen(URL + path, timeout=timeout) as r:
+        return json.loads(r.read() or b"{}")
+
+
+def send_in_background(payload):
+    """Fork so the agent's hook returns immediately; the child does the network call."""
+    try:
+        if os.fork() > 0:
+            return
+    except (OSError, AttributeError):
+        pass  # no fork: send inline
+    else:
+        os.setsid()
+        devnull = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(devnull, fd)
+        try:
+            post("/notify", payload)
+        except Exception:
+            pass
+        os._exit(0)
+    try:
+        post("/notify", payload)
+    except Exception:
+        pass
+
+
+def first_delivery(raw):
+    """True the first time this exact hook payload is seen. Lets the hooks be installed both
+    in settings.json and via the plugin without announcing everything twice."""
+    d = os.path.join(tempfile.gettempdir(), "agent-voice-%d" % os.getuid())
+    try:
+        os.makedirs(d, exist_ok=True)
+        now = time.time()
+        for n in os.listdir(d):
+            try:
+                if now - os.path.getmtime(os.path.join(d, n)) > 60:
+                    os.unlink(os.path.join(d, n))
+            except OSError:
+                pass
+        key = hashlib.sha1(raw if isinstance(raw, bytes) else raw.encode()).hexdigest()
+        os.close(os.open(os.path.join(d, key), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        return True
+    except FileExistsError:
+        return False
+    except OSError:
+        return True
+
+
+def last_assistant_text(transcript_path):
+    """Fallback for older Claude Code: pull the last assistant text from the JSONL transcript."""
+    try:
+        with open(transcript_path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 400_000))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except (OSError, TypeError):
+        return ""
+    for line in reversed(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("type") != "assistant":
+            continue
+        content = (e.get("message") or {}).get("content")
+        if isinstance(content, str) and content.strip():
+            return content
+        if isinstance(content, list):
+            t = "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+            if t.strip():
+                return t
+    return ""
+
+
+def claude_event(h):
+    ev = h.get("hook_event_name")
+    base = {
+        "host": host_name(),
+        "agent": "Claude",
+        "project": os.path.basename((h.get("cwd") or os.getcwd()).rstrip("/")),
+        "session": h.get("session_id", ""),
+    }
+    if ev == "Stop":
+        if h.get("stop_hook_active"):
+            return None
+        msg = h.get("last_assistant_message") or last_assistant_text(h.get("transcript_path"))
+        return dict(base, kind="done", message=msg or "")
+    if ev == "Notification":
+        nt = h.get("notification_type") or ""
+        msg = h.get("message") or ""
+        if nt in ("idle_prompt", "auth_success") or (not nt and "waiting for your input" in msg):
+            return None  # Stop already announced it / not actionable
+        kind = "question" if nt == "elicitation_dialog" else "permission"
+        return dict(base, kind=kind, message=msg)
+    if ev == "PermissionRequest":
+        tool = h.get("tool_name") or "a tool"
+        return dict(base, kind="permission", message="Claude needs your permission to use %s." % tool)
+    if ev == "PreToolUse":
+        tool = h.get("tool_name")
+        ti = h.get("tool_input") or {}
+        if tool == "AskUserQuestion":
+            qs = ti.get("questions") or []
+            q = qs[0].get("question", "") if qs and isinstance(qs[0], dict) else ""
+            return dict(base, kind="question", message=q)
+        if tool == "ExitPlanMode":
+            return dict(base, kind="plan", message="")
+    return None
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "status"
+    disabled = os.environ.get("AGENT_VOICE", "1").lower() in ("0", "off", "false", "no")
+
+    if cmd == "hook":
+        raw = sys.stdin.read()
+        try:
+            h = json.loads(raw)
+        except ValueError:
+            return 0
+        payload = None if disabled else claude_event(h)
+        if payload and not first_delivery(raw):
+            return 0
+        if payload:
+            send_in_background(payload)
+        return 0
+
+    if cmd == "codex":
+        args = argv[2:]
+        then = []
+        if "--then" in args:
+            i = args.index("--then")
+            then, args = args[i + 1 : -1], args[:i] + args[-1:]
+        raw = args[-1] if args else "{}"
+        try:
+            n = json.loads(raw)
+        except ValueError:
+            n = {}
+        if not disabled and n.get("type") == "agent-turn-complete":
+            send_in_background({
+                "host": host_name(),
+                "agent": "Codex",
+                "project": os.path.basename((n.get("cwd") or os.getcwd()).rstrip("/")),
+                "session": n.get("thread-id", ""),
+                "kind": "done",
+                "message": n.get("last-assistant-message") or "",
+            })
+        if then:  # chain to the previously configured notify program
+            try:
+                os.execvp(then[0], then + [raw])
+            except OSError:
+                pass
+        return 0
+
+    try:
+        if cmd == "say":
+            print(post("/say", {"text": " ".join(argv[2:]), "host": host_name(), "force": True}))
+        elif cmd == "test":
+            print(post("/notify", {"host": host_name(), "agent": "Claude", "project": "agent voice",
+                                   "kind": "permission", "force": True,
+                                   "message": "Test alert: voice notifications from this machine are working."}))
+        elif cmd == "mute":
+            mins = float(argv[2]) if len(argv) > 2 else 0
+            print(post("/mute", {"minutes": mins}))
+        elif cmd == "unmute":
+            print(post("/unmute", {}))
+        elif cmd == "status":
+            print(json.dumps(get("/status"), indent=2))
+        else:
+            print(__doc__)
+            return 2
+    except Exception as e:
+        print("agent-voice: daemon unreachable at %s (%s)" % (URL, e), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

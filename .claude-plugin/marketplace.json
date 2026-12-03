@@ -1,0 +1,14 @@
+{
+  "name": "agent-voice",
+  "owner": {
+    "name": "Matt Hamann"
+  },
+  "description": "Voice alerts for coding agents across machines.",
+  "plugins": [
+    {
+      "name": "agent-voice",
+      "source": "./plugin",
+      "description": "Spoken alerts on your Mac when a coding agent on any machine needs you (Phonon 31M TTS, ducking, meeting-aware)."
+    }
+  ]
+}
