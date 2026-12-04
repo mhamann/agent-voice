@@ -12,7 +12,7 @@ Phonon 31M (Gradium's small local TTS model, via the `ptts` package).
   open. Nothing listens on the network.
 - **Short:** each alert is one line, "<the work> needs you: <reason>", written by a small Claude
   model. Events are deduped and batched.
-- **A voice per machine,** so you know where it came from before the name is spoken.
+- **A voice per machine,** so you can tell where an alert came from without hearing a name.
 - **Ducking:** other audio (music, videos) drops to 15% while the alert plays, then returns
   to its previous level. Works with any output device, e.g. AirPods and built-in speakers.
 - **Meeting-aware:** while any app holds the microphone (Zoom, Teams, or Meet in a browser)
