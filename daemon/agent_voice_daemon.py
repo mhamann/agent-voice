@@ -45,7 +45,8 @@ DEFAULTS = {
     "loudness_dbfs": -14.0,  # normalize speech RMS to this level (null = raw Phonon level, ~-22)
     "duck_level": 0.15,  # other audio level while speaking; null or 1 disables ducking
     "summarize": True,
-    "skip_status_updates": True,  # drop "done" messages that are progress reports, not hand-offs
+    "skip_status_updates": True,
+    "skip_delegated_done": True,  # sub-agents' "finished" alerts: their parent reports back  # drop "done" messages that are progress reports, not hand-offs
     "summary_model": "claude-haiku-5-5",
     # Where to find an Anthropic-compatible endpoint + token for summaries.
     "llm_settings_file": str(HOME / ".claude/settings.json"),
@@ -203,26 +204,29 @@ class Phraser:
     """Turns an agent event into one short spoken line: what work, and why it needs you."""
 
     PROMPT = (
-        "You write spoken pager alerts for a developer who is away from the screen. They want "
-        "to hear when an agent hands control back to them: work is finished (including an "
-        "answer to their question), or they must answer, decide, approve or unblock something. "
-        "They do NOT want progress reports.\n\n"
-        "Decide first. skip=true ONLY when the work is still under way without them: jobs "
-        "running or queued, waiting on CI, builds, tests, reviews, merges or another agent, "
-        "'next I will...', 'I'll check back', polling or monitoring, or 'no action needed yet'. "
-        "Finished work, final answers, questions, decisions, approvals and failures that need "
-        "help are never skipped.\n\n"
-        "Otherwise write ONE plain spoken sentence, at most 16 words: "
-        "'<the work> needs you: <what to do or decide>' when they must act, or "
-        "'<the work> is done: <key outcome>' when it is finished.\n"
-        "- Name the work by its topic from the message (e.g. 'The timing budget review', "
-        "'Your RAM question'), using the project name only if it helps.\n"
-        "- Be concrete: the question to answer, the decision to make, what to approve.\n"
+        "You triage a coding agent's end-of-turn message for a developer who is away from the "
+        "screen and only wants to be interrupted when it is their move.\n\n"
+        "Answer these about the message:\n"
+        "- still_going: will the agent, its sub-agents, CI, builds, tests, reviews or other "
+        "automation keep working on this without the user? True for 'X passed, Y is next', "
+        "'only Z remains/is left', 'running now', 'waiting on CI/review/merge', 'I'll merge/"
+        "push/check back once...', 'I'm watching', 'not merging until...', 'no action needed "
+        "yet', or anything queued or in progress.\n"
+        "- user_must_act: does the message ask the user a question, or need them to decide, "
+        "approve, provide something, or fix a failure the agent can't? Things the agent will "
+        "do itself don't count.\n"
+        "- finished: is the requested work complete, or the user's question fully answered, "
+        "with nothing left for the agent to do?\n\n"
+        "Then line: ONE plain spoken sentence, at most 16 words: '<the work> needs you: <what "
+        "to do or decide>' if user_must_act, else '<the work> is done: <key outcome>'.\n"
+        "- Name the work by its topic (e.g. 'The timing budget review', 'Your RAM question'), "
+        "using the project name only if it helps. Be concrete.\n"
         "- Refer to the agent only as 'the agent', if at all.\n"
         "- NEVER mention machines or hosts, agent or model names (Claude, Codex, GPT, etc.), "
         "commit hashes, IDs, branch names, file paths, URLs or code. Avoid numbers unless "
         "essential.\n\n"
-        'Reply with only JSON: {"skip": true} or {"skip": false, "line": "<sentence>"}'
+        'Reply with only JSON: {"still_going": bool, "user_must_act": bool, "finished": bool, '
+        '"line": "<sentence>"}'
     )
     # Events that block the agent are always spoken; only "done" may be skipped.
     BLOCKING = ("permission", "question", "plan")
@@ -280,9 +284,7 @@ class Phraser:
 
     def _llm(self, label: str, kind: str, msg: str) -> str:
         if kind in self.BLOCKING:
-            user_note = "This event blocks the agent, so skip must be false.\n"
-        elif not self.cfg.get("skip_status_updates", True):
-            user_note = "skip must be false.\n"
+            user_note = "This event blocks the agent until the user responds: user_must_act is true.\n"
         else:
             user_note = ""
         user = (f"{user_note}Project: {label or '(unknown)'}\n"
@@ -291,6 +293,7 @@ class Phraser:
         body = {
             "model": self.cfg["summary_model"],
             "max_tokens": 200,
+            "temperature": 0,
             "thinking": {"type": "disabled"},  # else it may spend the budget thinking, no text
             "system": self.PROMPT,
             "messages": [{"role": "user", "content": user}],
@@ -315,7 +318,10 @@ class Phraser:
             r = json.loads(found[-1])
         except ValueError:
             raise ValueError("bad JSON in reply: %r" % s[:120]) from None
-        if r.get("skip") and kind not in self.BLOCKING and self.cfg.get("skip_status_updates", True):
+        # Speak when it's the user's move: they must act, or the work is finished and nothing
+        # is still running. Everything else is a progress report.
+        speak = bool(r.get("user_must_act")) or (bool(r.get("finished")) and not r.get("still_going"))
+        if not speak and kind not in self.BLOCKING and self.cfg.get("skip_status_updates", True):
             return ""
         line = plain(str(r.get("line") or "")).strip().strip('"')
         if not line:
@@ -443,6 +449,9 @@ class Hub:
         if self.muted_until() > now and not ev.get("force"):
             return "muted"
         kind = ev.get("kind", "info")
+        if kind == "done" and ev.get("delegated") and self.cfg.get("skip_delegated_done", True):
+            log.info("ignored done from delegated task in %s", ev.get("project"))
+            return "ignored"
         if kind == "done" and is_structured(ev.get("message", "")):
             log.info("ignored structured output from %s", ev.get("project"))
             return "ignored"

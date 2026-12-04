@@ -29,7 +29,7 @@ agent-voice mute [MINUTES]  # mute (no number = until unmuted)
 agent-voice unmute
 ```
 
-`AGENT_VOICE=0` in an agent's environment silences that agent only. If a command prints
+`AGENT_VOICE=0` in an agent's environment silences that agent only. `AGENT_VOICE_DELEGATED=1` marks it as a sub-agent. If a command prints
 "daemon unreachable", see Troubleshooting.
 
 ## Settings (receiver Mac only)
@@ -51,6 +51,7 @@ for a meeting, so check `agent-voice status` first.
 | `meeting_ignore` | Apple speech services | substrings of bundle ids/paths of mic users that aren't meetings |
 | `summarize`, `summary_model` | `true`, `claude-haiku-5-5` | a small model writes each alert line |
 | `skip_status_updates` | `true` | stay silent when an agent's turn ends with a progress report (still running, waiting on CI/review, "next I'll...") rather than finished work or something to act on; logged as `skipped status update` |
+| `skip_delegated_done` | `true` | drop "finished" alerts from sub-agents (T3 Code delegated tasks, or any agent run with `AGENT_VOICE_DELEGATED=1`); their parent reports back. Their permission prompts and questions still play. Logged as `ignored done from delegated task` |
 | `speed` | `0` | Phonon `duration_delta`; negative is faster |
 | `chime` | Glass.aiff | sound before an alert; `null` for none |
 

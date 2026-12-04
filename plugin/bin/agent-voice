@@ -13,7 +13,8 @@ modes fork, send in the background and always exit 0.
   agent-voice unmute | status | test
 
 Env: AGENT_VOICE=0 disables; AGENT_VOICE_HOST overrides the spoken machine name;
-AGENT_VOICE_URL overrides the endpoint.
+AGENT_VOICE_URL overrides the endpoint; AGENT_VOICE_DELEGATED=1 marks a sub-agent (its
+"finished" alerts are dropped; T3 Code delegated tasks are detected automatically).
 """
 import hashlib
 import json
@@ -26,6 +27,13 @@ import urllib.request
 
 URL = os.environ.get("AGENT_VOICE_URL", "http://127.0.0.1:47123")
 NAME_FILE = os.path.expanduser("~/.config/agent-voice/host-name")
+
+
+def delegated():
+    """True inside a sub-agent another agent started (its parent reports back to the user).
+    T3 Code marks delegated tasks in T3CODE_THREAD_ID; AGENT_VOICE_DELEGATED=1 works anywhere."""
+    return (os.environ.get("AGENT_VOICE_DELEGATED") == "1"
+            or os.environ.get("T3CODE_THREAD_ID", "").startswith("thread:delegated-task:"))
 
 
 def host_name():
@@ -132,6 +140,7 @@ def claude_event(h):
         "agent": "Claude",
         "project": os.path.basename((h.get("cwd") or os.getcwd()).rstrip("/")),
         "cwd": h.get("cwd") or os.getcwd(),
+        "delegated": delegated(),
         "session": h.get("session_id", ""),
     }
     if ev == "Stop":
@@ -198,6 +207,7 @@ def main(argv):
                 "agent": "Codex",
                 "project": os.path.basename((n.get("cwd") or os.getcwd()).rstrip("/")),
                 "cwd": n.get("cwd") or os.getcwd(),
+                "delegated": delegated(),
                 "session": n.get("thread-id", ""),
                 "kind": "done",
                 "message": n.get("last-assistant-message") or "",
