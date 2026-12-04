@@ -45,6 +45,7 @@ DEFAULTS = {
     "loudness_dbfs": -14.0,  # normalize speech RMS to this level (null = raw Phonon level, ~-22)
     "duck_level": 0.15,  # other audio level while speaking; null or 1 disables ducking
     "summarize": True,
+    "skip_status_updates": True,  # drop "done" messages that are progress reports, not hand-offs
     "summary_model": "claude-haiku-5-5",
     # Where to find an Anthropic-compatible endpoint + token for summaries.
     "llm_settings_file": str(HOME / ".claude/settings.json"),
@@ -202,21 +203,29 @@ class Phraser:
     """Turns an agent event into one short spoken line: what work, and why it needs you."""
 
     PROMPT = (
-        "You write spoken pager alerts that tell a developer, away from the screen, which piece "
-        "of work needs their attention and why. Output ONE plain sentence, at most 16 words, "
-        "shaped like '<the work> needs you: <reason>' or '<the work> is done: <key outcome>'.\n"
+        "You write spoken pager alerts for a developer who is away from the screen. They want "
+        "to hear when an agent hands control back to them: work is finished (including an "
+        "answer to their question), or they must answer, decide, approve or unblock something. "
+        "They do NOT want progress reports.\n\n"
+        "Decide first. skip=true ONLY when the work is still under way without them: jobs "
+        "running or queued, waiting on CI, builds, tests, reviews, merges or another agent, "
+        "'next I will...', 'I'll check back', polling or monitoring, or 'no action needed yet'. "
+        "Finished work, final answers, questions, decisions, approvals and failures that need "
+        "help are never skipped.\n\n"
+        "Otherwise write ONE plain spoken sentence, at most 16 words: "
+        "'<the work> needs you: <what to do or decide>' when they must act, or "
+        "'<the work> is done: <key outcome>' when it is finished.\n"
         "- Name the work by its topic from the message (e.g. 'The timing budget review', "
-        "'Arduplane failsafe tuning'), using the project name only if it helps.\n"
-        "- The reason must be concrete: the question to answer, the decision to make, what to "
-        "approve, or the outcome.\n"
-        "- If the agent asks a question or needs a decision, approval or action, say that, "
-        "not the background.\n"
+        "'Your RAM question'), using the project name only if it helps.\n"
+        "- Be concrete: the question to answer, the decision to make, what to approve.\n"
         "- Refer to the agent only as 'the agent', if at all.\n"
         "- NEVER mention machines or hosts, agent or model names (Claude, Codex, GPT, etc.), "
         "commit hashes, IDs, branch names, file paths, URLs or code. Avoid numbers unless "
-        "essential.\n"
-        "Output only the sentence."
+        "essential.\n\n"
+        'Reply with only JSON: {"skip": true} or {"skip": false, "line": "<sentence>"}'
     )
+    # Events that block the agent are always spoken; only "done" may be skipped.
+    BLOCKING = ("permission", "question", "plan")
     KINDS = {
         "done": "the agent finished its turn and is waiting",
         "permission": "the agent is blocked waiting for permission",
@@ -242,8 +251,17 @@ class Phraser:
                 log.warning("phrasing failed, falling back: %s", e)
         return self.fallback(label, kind, msg)
 
+    STATUS = re.compile(r"\b(in progress|still running|is running|are running|in the background|"
+                        r"waiting (on|for)|queued|I'll check back|will check back|polling|"
+                        r"no action needed|next,? I'?ll)\b", re.I)
+
+    def fallback(self, label: str, kind: str, msg: str) -> str:
+        if kind == "done" and self.cfg.get("skip_status_updates", True) and self.STATUS.search(msg or ""):
+            return ""
+        return self._template(label, kind, msg)
+
     @staticmethod
-    def fallback(label: str, kind: str, msg: str) -> str:
+    def _template(label: str, kind: str, msg: str) -> str:
         work = label.capitalize() if label else "An agent"
         s = ""
         for sent in re.split(r"(?<=[.!?])\s+", scrub(plain(msg))):
@@ -261,7 +279,13 @@ class Phraser:
         return f"{work}: {s}" if s else f"{work} needs your attention."
 
     def _llm(self, label: str, kind: str, msg: str) -> str:
-        user = (f"Project: {label or '(unknown)'}\n"
+        if kind in self.BLOCKING:
+            user_note = "This event blocks the agent, so skip must be false.\n"
+        elif not self.cfg.get("skip_status_updates", True):
+            user_note = "skip must be false.\n"
+        else:
+            user_note = ""
+        user = (f"{user_note}Project: {label or '(unknown)'}\n"
                 f"Event: {self.KINDS.get(kind, 'the agent needs attention')}\n"
                 f"Agent message:\n{(msg or '(none)')[-6000:]}")
         body = {
@@ -284,10 +308,19 @@ class Phraser:
         with urllib.request.urlopen(req, timeout=8) as r:
             out = json.loads(r.read())
         s = "".join(b.get("text", "") for b in out.get("content", []) if b.get("type") == "text")
-        s = plain(s).strip().strip('"')
-        if not s:
-            raise ValueError("empty reply")
-        return scrub(s) if AGENT_NAMES.search(s) else s
+        found = re.findall(r"\{[^{}]*\}", s)
+        if not found:
+            raise ValueError("no JSON in reply: %r" % s[:120])
+        try:
+            r = json.loads(found[-1])
+        except ValueError:
+            raise ValueError("bad JSON in reply: %r" % s[:120]) from None
+        if r.get("skip") and kind not in self.BLOCKING and self.cfg.get("skip_status_updates", True):
+            return ""
+        line = plain(str(r.get("line") or "")).strip().strip('"')
+        if not line:
+            raise ValueError("empty line")
+        return scrub(line) if AGENT_NAMES.search(line) else line
 
 
 # --------------------------------------------------------------------------- speaker
@@ -381,6 +414,7 @@ class Hub:
         self.phrase = Phraser(cfg)
         self.speaker = Speaker(cfg)
         self.spoken = 0
+        self.skipped = 0
         self.last: dict | None = None
         self.held: list[dict] = []  # composed alerts held during a meeting
         self.meeting: list[str] = []
@@ -460,26 +494,39 @@ class Hub:
                     for ev in (e for e in batch if not e.get("force")):
                         self._hold(ev, apps, record=(mode == "hold"))
                     batch = keep
+            lines = []
+            for ev in batch:
+                text = self._compose_or_skip(ev)
+                if text:
+                    lines.append((text, self.voice_for(ev)))
             limit = self.cfg["max_batch"]
-            extra = max(0, len(batch) - limit)
-            for i, ev in enumerate(batch[:limit]):
+            extra = max(0, len(lines) - limit)
+            for i, (text, voice) in enumerate(lines[:limit]):
                 try:
-                    text = self.compose(ev)
-                    voice = self.voice_for(ev)
                     log.info("speak [%s]: %s", voice, text)
                     self.speaker.speak(text, chime=(i == 0), voice=voice)
                     self.spoken += 1
                     self.last = {"text": text, "at": time.time()}
                 except Exception:  # noqa: BLE001
-                    log.exception("failed to speak %s", ev)
+                    log.exception("failed to speak %r", text)
             if extra:
                 self.speaker.speak(f"Plus {extra} more.", chime=False)
 
-    def _hold(self, ev: dict, apps: list[str], record: bool) -> None:
+    def _compose_or_skip(self, ev: dict) -> str:
+        """The line to speak for an event, or "" for a status update nobody needs to hear."""
         try:
             text = self.compose(ev)
         except Exception:  # noqa: BLE001
             log.exception("compose failed %s", ev)
+            return ""
+        if not text:
+            self.skipped += 1
+            log.info("skipped status update: %s", plain(ev.get("message") or "")[:160])
+        return text
+
+    def _hold(self, ev: dict, apps: list[str], record: bool) -> None:
+        text = self._compose_or_skip(ev)
+        if not text:
             return
         log.info("in meeting (%s), %s: %s", ", ".join(apps), "holding" if record else "banner only", text)
         try:
@@ -559,6 +606,7 @@ def make_handler(hub: Hub):
                     "muted_until": mu if mu > time.time() else None,
                     "queued": hub.q.qsize(),
                     "spoken": hub.spoken,
+                    "skipped": hub.skipped,
                     "last": hub.last,
                     "meeting_apps": hub.meeting,
                     "held": [h["text"] for h in hub.held],

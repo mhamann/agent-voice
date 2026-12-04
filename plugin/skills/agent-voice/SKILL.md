@@ -49,7 +49,8 @@ for a meeting, so check `agent-voice status` first.
 | `meeting_mode` | `hold` | `hold`: silent banner, spoken recap after the mic is free; `skip`: banner only; `off` |
 | `meeting_clear_seconds` | `15` | how long the mic must be free before the recap |
 | `meeting_ignore` | Apple speech services | substrings of bundle ids/paths of mic users that aren't meetings |
-| `summarize`, `summary_model` | `true`, `claude-haiku-5-5` | summary of "finished" messages |
+| `summarize`, `summary_model` | `true`, `claude-haiku-5-5` | a small model writes each alert line |
+| `skip_status_updates` | `true` | stay silent when an agent's turn ends with a progress report (still running, waiting on CI/review, "next I'll...") rather than finished work or something to act on; logged as `skipped status update` |
 | `speed` | `0` | Phonon `duration_delta`; negative is faster |
 | `chime` | Glass.aiff | sound before an alert; `null` for none |
 
@@ -81,6 +82,7 @@ Check `agent-voice status`, then `tail -50 ~/Library/Logs/agent-voice.log` on th
 - **Nothing spoken, log says `in meeting (...)`**: an app holds the mic. Run
   `~/.local/share/agent-voice/duck/mic-users` to see which. If it isn't a call, close that
   tab or add it to `meeting_ignore`.
+- **`skipped status update`**: the turn ended with a progress report, so nothing was spoken. Set `skip_status_updates` to `false` to hear these.
 - **`duplicate`**: the same session sent the same kind of alert within 20 s.
 - **`ducking failed ... falling back to afplay`**: the alert still played, just without
   lowering other audio. Usually the System Audio Recording permission for

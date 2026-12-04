@@ -6,6 +6,7 @@
   "loudness_dbfs": -14.0,
   "duck_level": 0.15,
   "summarize": true,
+  "skip_status_updates": true,
   "summary_model": "claude-haiku-5-5",
   "host_names": {},
   "host_voices": {
