@@ -157,18 +157,72 @@ def speakable_name(name: str) -> str:
     return re.sub(r"[-_.]+", " ", name).strip()
 
 
+def work_label(ev: dict) -> str:
+    """Spoken name of the project an event came from, or "" when the folder name says nothing
+    (T3 scratch chats, t3-<hash> worktrees, home dirs). For T3 worktrees, the repo name."""
+    cwd = str(ev.get("cwd") or "")
+    if "/.t3/scratch/" in cwd:
+        return ""
+    m = re.search(r"/\.t3/worktrees/([^/]+)/", cwd)
+    name = m.group(1) if m else str(ev.get("project") or "")
+    if re.match(r"^\d{4}-\d{2}-\d{2}-", name) or re.fullmatch(r"(t3-)?[0-9a-f]{6,}(-[0-9a-f]+)?", name):
+        return ""
+    if cwd and os.path.basename(cwd.rstrip("/")) in ("", os.path.basename(str(HOME))) and not m:
+        return ""
+    return speakable_name(name)
+
+
+AGENT_NAMES = re.compile(r"\b(Claude( Code)?|Codex|GPT[-\w.]*|Haiku|Sonnet|Opus|Fable)\b('s)?", re.I)
+HEXISH = re.compile(r"\b(?=[0-9a-f]*\d)[0-9a-f]{7,}\b")
+
+
+def scrub(text: str) -> str:
+    """Heuristic clean-up for when no LLM is available: drop agent/model names and hashes."""
+    text = AGENT_NAMES.sub("", HEXISH.sub("", text))
+    text = re.sub(r"\(\s*(commit|id|sha)?\s*\)", "", text, flags=re.I)
+    return re.sub(r"\s+([,.;:!?])", r"\1", re.sub(r"\s{2,}", " ", text)).strip(" ,;:")
+
+
+def is_structured(msg: str) -> bool:
+    """True for machine output (a bare JSON object/array), e.g. a delegated child's result."""
+    t = (msg or "").strip()
+    if not t or t[0] not in "[{":
+        return False
+    try:
+        json.loads(t)
+        return True
+    except ValueError:
+        return False
+
+
 # --------------------------------------------------------------------------- summarizer
 
 
-class Summarizer:
+class Phraser:
+    """Turns an agent event into one short spoken line: what work, and why it needs you."""
+
     PROMPT = (
-        "You write pager-style voice alerts. Turn a coding agent's final chat message into ONE "
-        "terse spoken sentence of AT MOST 15 words for a developer who is away from the screen. "
-        "If the agent asks a question, needs a decision, or is blocked, say only that "
-        "(e.g. 'Needs your call on running the production backfill now or tonight.'). "
-        "Otherwise say the outcome (e.g. 'Invoice migration done, all tests pass.'). "
-        "No markdown, paths, code, numbers lists, quotes or preamble. Output only the sentence."
+        "You write spoken pager alerts that tell a developer, away from the screen, which piece "
+        "of work needs their attention and why. Output ONE plain sentence, at most 16 words, "
+        "shaped like '<the work> needs you: <reason>' or '<the work> is done: <key outcome>'.\n"
+        "- Name the work by its topic from the message (e.g. 'The timing budget review', "
+        "'Arduplane failsafe tuning'), using the project name only if it helps.\n"
+        "- The reason must be concrete: the question to answer, the decision to make, what to "
+        "approve, or the outcome.\n"
+        "- If the agent asks a question or needs a decision, approval or action, say that, "
+        "not the background.\n"
+        "- Refer to the agent only as 'the agent', if at all.\n"
+        "- NEVER mention machines or hosts, agent or model names (Claude, Codex, GPT, etc.), "
+        "commit hashes, IDs, branch names, file paths, URLs or code. Avoid numbers unless "
+        "essential.\n"
+        "Output only the sentence."
     )
+    KINDS = {
+        "done": "the agent finished its turn and is waiting",
+        "permission": "the agent is blocked waiting for permission",
+        "question": "the agent is asking the user a question",
+        "plan": "the agent has a plan ready for review",
+    }
 
     def __init__(self, cfg: dict):
         self.cfg = cfg
@@ -180,24 +234,42 @@ class Summarizer:
         except Exception as e:  # noqa: BLE001
             log.info("no LLM settings for summaries (%s); using heuristic", e)
 
-    def __call__(self, text: str) -> str:
-        if not text.strip():
-            return ""
-        if len(plain(text).split()) <= 18:
-            return first_sentence(text)
+    def __call__(self, label: str, kind: str, msg: str) -> str:
         if self.cfg.get("summarize") and self.token:
             try:
-                return self._llm(text)
+                return self._llm(label, kind, msg)
             except Exception as e:  # noqa: BLE001
-                log.warning("summary failed, falling back: %s", e)
-        return first_sentence(text)
+                log.warning("phrasing failed, falling back: %s", e)
+        return self.fallback(label, kind, msg)
 
-    def _llm(self, text: str) -> str:
+    @staticmethod
+    def fallback(label: str, kind: str, msg: str) -> str:
+        work = label.capitalize() if label else "An agent"
+        s = ""
+        for sent in re.split(r"(?<=[.!?])\s+", scrub(plain(msg))):
+            if len(sent.split()) >= 4:  # skip "Done." / "Codex here." openers
+                s = first_sentence(sent, 20)
+                break
+        if kind == "permission":
+            return f"{work} needs your permission."
+        if kind == "question":
+            return f"{work} has a question: {s}" if s else f"{work} has a question for you."
+        if kind == "plan":
+            return f"{work} has a plan ready for your review."
+        if kind == "done":
+            return f"{work} is done: {s}" if s else f"{work} is done and waiting for you."
+        return f"{work}: {s}" if s else f"{work} needs your attention."
+
+    def _llm(self, label: str, kind: str, msg: str) -> str:
+        user = (f"Project: {label or '(unknown)'}\n"
+                f"Event: {self.KINDS.get(kind, 'the agent needs attention')}\n"
+                f"Agent message:\n{(msg or '(none)')[-6000:]}")
         body = {
             "model": self.cfg["summary_model"],
-            "max_tokens": 80,
+            "max_tokens": 200,
+            "thinking": {"type": "disabled"},  # else it may spend the budget thinking, no text
             "system": self.PROMPT,
-            "messages": [{"role": "user", "content": text[-6000:]}],
+            "messages": [{"role": "user", "content": user}],
         }
         req = urllib.request.Request(
             f"{self.base}/v1/messages",
@@ -214,8 +286,8 @@ class Summarizer:
         s = "".join(b.get("text", "") for b in out.get("content", []) if b.get("type") == "text")
         s = plain(s).strip().strip('"')
         if not s:
-            raise ValueError("empty summary")
-        return s
+            raise ValueError("empty reply")
+        return scrub(s) if AGENT_NAMES.search(s) else s
 
 
 # --------------------------------------------------------------------------- speaker
@@ -306,7 +378,7 @@ class Hub:
         self.cfg = cfg
         self.q: queue.Queue = queue.Queue()
         self.recent: dict[str, float] = {}
-        self.summarize = Summarizer(cfg)
+        self.phrase = Phraser(cfg)
         self.speaker = Speaker(cfg)
         self.spoken = 0
         self.last: dict | None = None
@@ -337,6 +409,9 @@ class Hub:
         if self.muted_until() > now and not ev.get("force"):
             return "muted"
         kind = ev.get("kind", "info")
+        if kind == "done" and is_structured(ev.get("message", "")):
+            log.info("ignored structured output from %s", ev.get("project"))
+            return "ignored"
         # permission/question/plan for the same session collapse into one "attention" slot
         slot = "attention" if kind in ("permission", "question", "plan") else kind
         key = "|".join(
@@ -360,25 +435,10 @@ class Hub:
     def compose(self, ev: dict) -> str:
         if ev.get("kind") == "say":
             return plain(ev.get("text", ""))[:400]
-        host = ev.get("host") or "unknown host"
-        host = self.cfg["host_names"].get(host, host)
-        project = speakable_name(ev.get("project", ""))
-        agent = ev.get("agent") or "Agent"
-        where = f"{host}, {project}." if project else f"{host}."
         msg = ev.get("message") or ""
-        kind = ev.get("kind")
-        if kind == "done":
-            s = self.summarize(msg)
-            return f"{where} {agent} finished. {s}" if s else f"{where} {agent} finished and is waiting for you."
-        if kind == "permission":
-            s = first_sentence(msg) or f"{agent} needs your permission."
-            return f"{where} {s}"
-        if kind == "question":
-            s = first_sentence(msg, 30)
-            return f"{where} {agent} has a question. {s}" if s else f"{where} {agent} has a question for you."
-        if kind == "plan":
-            return f"{where} {agent} has a plan ready for your review."
-        return f"{where} {first_sentence(msg) or agent + ' needs your attention.'}"
+        if ev.get("force"):  # `agent-voice test`: speak as written
+            return plain(msg) or "Test alert."
+        return self.phrase(work_label(ev), ev.get("kind") or "info", msg)
 
     def _worker(self) -> None:
         while True:
@@ -413,8 +473,7 @@ class Hub:
                 except Exception:  # noqa: BLE001
                     log.exception("failed to speak %s", ev)
             if extra:
-                hosts = sorted({str(e.get("host")) for e in batch[limit:]})
-                self.speaker.speak(f"Plus {extra} more from {', '.join(hosts)}.", chime=False)
+                self.speaker.speak(f"Plus {extra} more.", chime=False)
 
     def _hold(self, ev: dict, apps: list[str], record: bool) -> None:
         try:

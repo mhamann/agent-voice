@@ -10,7 +10,7 @@ Phonon 31M (Gradium's small local TTS model, via the `ptts` package).
 
 - **Every machine:** remote machines reach the Mac via reverse SSH tunnels the Mac keeps
   open. Nothing listens on the network.
-- **Short:** long "finished" messages are summarized to a pager-style line by a small Claude
+- **Short:** each alert is one line, "<the work> needs you: <reason>", written by a small Claude
   model. Events are deduped and batched.
 - **A voice per machine,** so you know where it came from before the name is spoken.
 - **Ducking:** other audio (music, videos) drops to 15% while the alert plays, then returns

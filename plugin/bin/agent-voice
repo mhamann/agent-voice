@@ -131,6 +131,7 @@ def claude_event(h):
         "host": host_name(),
         "agent": "Claude",
         "project": os.path.basename((h.get("cwd") or os.getcwd()).rstrip("/")),
+        "cwd": h.get("cwd") or os.getcwd(),
         "session": h.get("session_id", ""),
     }
     if ev == "Stop":
@@ -147,7 +148,10 @@ def claude_event(h):
         return dict(base, kind=kind, message=msg)
     if ev == "PermissionRequest":
         tool = h.get("tool_name") or "a tool"
-        return dict(base, kind="permission", message="Claude needs your permission to use %s." % tool)
+        ti = h.get("tool_input") or {}
+        what = ti.get("description") or ti.get("command") or ti.get("file_path") or ti.get("url") or ""
+        msg = "Needs permission to use %s%s" % (tool, (": " + str(what)[:300]) if what else ".")
+        return dict(base, kind="permission", message=msg)
     if ev == "PreToolUse":
         tool = h.get("tool_name")
         ti = h.get("tool_input") or {}
@@ -193,6 +197,7 @@ def main(argv):
                 "host": host_name(),
                 "agent": "Codex",
                 "project": os.path.basename((n.get("cwd") or os.getcwd()).rstrip("/")),
+                "cwd": n.get("cwd") or os.getcwd(),
                 "session": n.get("thread-id", ""),
                 "kind": "done",
                 "message": n.get("last-assistant-message") or "",
