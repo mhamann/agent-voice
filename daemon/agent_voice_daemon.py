@@ -12,6 +12,7 @@ Endpoints (JSON):
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -387,8 +388,9 @@ class Speaker:
         level = self.cfg.get("duck_level")
         if level is None or float(level) >= 1 or not DUCK_APP.exists():
             return False
-        status = Path(tempfile.mkstemp(suffix=".status")[1])
-        status.write_text("")
+        fd, name = tempfile.mkstemp(suffix=".status")
+        os.close(fd)
+        status = Path(name)
         args = ["--level", str(level), "--volume", str(self.cfg.get("volume", 1.0)), "--status", str(status)]
         if chime:
             args += ["--chime", self.cfg["chime"]]
@@ -516,8 +518,12 @@ class Hub:
                     self.speaker.speak(text, chime=(i == 0), voice=voice)
                     self.spoken += 1
                     self.last = {"text": text, "at": time.time()}
-                except Exception:  # noqa: BLE001
+                except Exception as e:  # noqa: BLE001
                     log.exception("failed to speak %r", text)
+                    if isinstance(e, OSError) and e.errno == errno.EMFILE:
+                        # Out of file handles: the daemon can't recover, so exit and let launchd restart it.
+                        log.critical("out of file handles; exiting so launchd restarts the daemon")
+                        os._exit(1)
             if extra:
                 self.speaker.speak(f"Plus {extra} more.", chime=False)
 
